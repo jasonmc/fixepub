@@ -25,14 +25,9 @@
           inherit src;
           cargoLock.lockFile = ./Cargo.lock;
           doCheck = false;
-          nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs =
-            [
-              pkgs.zstd
-            ]
-            ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
-              # Additional darwin specific inputs can be set here
-              pkgs.darwin.libiconv
+          buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+            # Additional darwin specific inputs can be set here
+            pkgs.darwin.libiconv
           ];
           strictDeps = true;
         };
@@ -41,7 +36,7 @@
 
         fixepubStatic = pkgs.pkgsStatic.rustPlatform.buildRustPackage (packageArgs // {
           doCheck = true;
-          buildInputs = [ pkgs.pkgsStatic.zstd ];
+          buildInputs = [];
           allowedReferences = [];
         });
 

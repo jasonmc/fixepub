@@ -425,10 +425,7 @@ fn process_document(
         *encoding = "UTF-8".to_owned();
     }
     if kind == DocumentKind::Xhtml {
-        changed |= !content
-            .strip_prefix(b"\xef\xbb\xbf")
-            .unwrap_or(content)
-            .starts_with(b"<?xml ");
+        changed |= !has_explicit_utf8_xml_declaration(content);
     }
     if !changed {
         return Ok(None);
@@ -447,6 +444,71 @@ fn process_document(
         }
     }
     Ok(Some(result))
+}
+
+fn is_xml_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn has_explicit_utf8_xml_declaration(content: &[u8]) -> bool {
+    let rest = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content);
+    let Some(rest) = rest.strip_prefix(b"<?xml") else {
+        return false;
+    };
+    if !rest.first().copied().is_some_and(is_xml_whitespace) {
+        return false;
+    }
+    let Some(end) = rest.windows(2).position(|window| window == b"?>") else {
+        return false;
+    };
+    let mut decl = &rest[..end];
+    let mut has_utf8_encoding = false;
+    while !decl.is_empty() {
+        let ws = decl
+            .iter()
+            .position(|b| !is_xml_whitespace(*b))
+            .unwrap_or(decl.len());
+        if ws == decl.len() {
+            break;
+        }
+        if ws == 0 {
+            return false;
+        }
+        let trimmed = &decl[ws..];
+        let name_end = trimmed
+            .iter()
+            .position(|b| is_xml_whitespace(*b) || *b == b'=')
+            .unwrap_or(trimmed.len());
+        let name = &trimmed[..name_end];
+        let after_name = &trimmed[name_end..];
+        let Some(eq_pos) = after_name.iter().position(|b| !is_xml_whitespace(*b)) else {
+            return false;
+        };
+        if after_name[eq_pos] != b'=' {
+            return false;
+        }
+        let after_eq = &after_name[eq_pos + 1..];
+        let Some(quote_pos) = after_eq.iter().position(|b| !is_xml_whitespace(*b)) else {
+            return false;
+        };
+        let quote = after_eq[quote_pos];
+        if quote != b'"' && quote != b'\'' {
+            return false;
+        }
+        let value_start = &after_eq[quote_pos + 1..];
+        let Some(close_pos) = value_start.iter().position(|b| *b == quote) else {
+            return false;
+        };
+        let value = &value_start[..close_pos];
+        if name == b"encoding" {
+            if !value.eq_ignore_ascii_case(b"utf-8") {
+                return false;
+            }
+            has_utf8_encoding = true;
+        }
+        decl = &value_start[close_pos + 1..];
+    }
+    has_utf8_encoding
 }
 
 fn child_base(parent_base: &str, attributes: &[xml::attribute::OwnedAttribute]) -> String {
@@ -951,16 +1013,61 @@ mod tests {
 
     #[test]
     fn unchanged_documents_are_byte_preserved() {
-        let content = b"<?xml version='1.0'?><html><body><img src='cover.png'/></body></html>";
-        assert!(process_document(
-            "chapter.xhtml",
-            content,
-            &HashMap::new(),
-            DocumentKind::Xhtml,
-            "en"
-        )
-        .unwrap()
-        .is_none());
+        for content in [
+            b"<?xml version='1.0' encoding='utf-8'?><html><body><img src='cover.png'/></body></html>"
+                .as_slice(),
+            b"\xef\xbb\xbf<?xml\tversion = \"1.0\"\nencoding = 'UTF-8'\r\nstandalone='no'?><html/>",
+        ] {
+            assert!(process_document(
+                "chapter.xhtml",
+                content,
+                &HashMap::new(),
+                DocumentKind::Xhtml,
+                "en"
+            )
+            .unwrap()
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn xhtml_without_explicit_utf8_encoding_declaration_is_repaired() {
+        for content in [
+            b"<?xml version='1.0'?><html><body>caf\xc3\xa9</body></html>".as_slice(),
+            b"<?xml version=\"1.0\" encoding=\"utf8\"?><html><body>caf\xc3\xa9</body></html>",
+            b"<?xml-stylesheet href=\"style.css\" type=\"text/css\"?><html><body>caf\xc3\xa9</body></html>",
+        ] {
+            let output = process_document(
+                "chapter.xhtml",
+                content,
+                &HashMap::new(),
+                DocumentKind::Xhtml,
+                "en",
+            )
+            .unwrap()
+            .expect("expected XHTML without explicit UTF-8 XML declaration to be rewritten");
+            let text = String::from_utf8(output.clone()).unwrap();
+            assert!(
+                text.starts_with(r#"<?xml version="1.0" encoding="UTF-8"?>"#),
+                "{text}"
+            );
+            assert!(text.contains("café"), "{text}");
+            assert!(process_document(
+                "chapter.xhtml",
+                &output,
+                &HashMap::new(),
+                DocumentKind::Xhtml,
+                "en"
+            )
+            .unwrap()
+            .is_none());
+        }
+        assert!(!has_explicit_utf8_xml_declaration(
+            b"<?xml version=\"1.0\"encoding=\"utf-8\"?><html/>"
+        ));
+        assert!(!has_explicit_utf8_xml_declaration(
+            b"<?xml version=\"1.0\" encoding=\"utf-8\"standalone=\"no\"?><html/>"
+        ));
     }
 
     #[test]

@@ -21,7 +21,7 @@ are protected unless `--force` is supplied. Output is committed only after the
 whole repair succeeds; failed repairs leave existing files intact.
 
 The tool removes images without a nonempty `src`, removes link fragments that
-point to a chapter's body ID, ensures XHTML has an XML declaration, and repairs
+point to a chapter's body ID, ensures XHTML has a UTF-8 XML declaration, and repairs
 missing or invalid package language metadata. The fallback language defaults to
 `en`; use `--language` to choose another valid BCP 47 tag. Valid language metadata
 is preserved.

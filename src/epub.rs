@@ -14,7 +14,21 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 const XHTML: &str = "http://www.w3.org/1999/xhtml";
 const DC: &str = "http://purl.org/dc/elements/1.1/";
 const OPF: &str = "http://www.idpf.org/2007/opf";
+const NCX: &str = "http://www.daisy.org/z3986/2005/ncx/";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DocumentKind {
+    Xhtml,
+    Ncx,
+    Package,
+}
+
+#[derive(Default)]
+struct ManifestDocuments {
+    xhtml: HashSet<String>,
+    ncx: HashSet<String>,
+}
 
 pub(crate) fn change_file_stem(
     original_path: &Path,
@@ -31,6 +45,7 @@ pub(crate) fn change_file_stem(
 fn xml_events<'a>(
     path: &'a str,
     content: impl Read + 'a,
+    allow_xhtml_entities: bool,
 ) -> impl Iterator<Item = Result<XmlEvent, FixError>> + 'a {
     let mut reader = ParserConfig::new()
         .ignore_comments(false)
@@ -52,7 +67,7 @@ fn xml_events<'a>(
             XmlEvent::StartDocument {
                 standalone: value, ..
             } => standalone = *value == Some(true),
-            XmlEvent::Doctype { syntax } if is_xhtml(path) && !standalone => {
+            XmlEvent::Doctype { syntax } if allow_xhtml_entities && !standalone => {
                 // The XML parser gives configured entities precedence over the
                 // internal subset. Supply only names not declared by the document.
                 let declared = declared_entity_names(syntax);
@@ -114,8 +129,12 @@ fn xml_error(path: &str, error: impl std::fmt::Display) -> FixError {
     }
 }
 
-fn parse(path: &str, content: &[u8]) -> Result<Vec<XmlEvent>, FixError> {
-    xml_events(path, content).collect()
+fn parse(
+    path: &str,
+    content: &[u8],
+    allow_xhtml_entities: bool,
+) -> Result<Vec<XmlEvent>, FixError> {
+    xml_events(path, content, allow_xhtml_entities).collect()
 }
 
 pub(crate) fn fix(
@@ -147,10 +166,16 @@ pub(crate) fn fix(
         return Err(xml_error(&opf_path, "package document is missing"));
     }
 
+    let manifest =
+        collect_manifest_documents(&opf_path, BufReader::new(archive.by_name(&opf_path)?))?;
+
     // Only read as far as the body start tag in this pass. Images, fonts, and
     // other binary assets are never decompressed or retained in memory.
     let mut body_ids = HashMap::new();
-    for name in names.iter().filter(|name| is_xhtml(name)) {
+    for name in names
+        .iter()
+        .filter(|name| classify_document(name, &opf_path, &manifest) == Some(DocumentKind::Xhtml))
+    {
         if let Some(id) = collect_body_id(name, BufReader::new(archive.by_name(name)?))? {
             body_ids.insert(name.clone(), id);
         }
@@ -175,14 +200,14 @@ pub(crate) fn fix(
         )?);
         for name in names {
             if name != "mimetype" {
-                if is_xhtml(&name) || name == opf_path {
+                let kind = classify_document(&name, &opf_path, &manifest);
+                if let Some(kind) = kind {
                     let mut file = archive.by_name(&name)?;
                     let options = file.options();
                     let mut content = Vec::new();
                     file.read_to_end(&mut content)?;
                     drop(file);
-                    let repaired =
-                        process_document(&name, &content, &body_ids, name == opf_path, language)?;
+                    let repaired = process_document(&name, &content, &body_ids, kind, language)?;
                     if let Some(repaired) = repaired {
                         output.start_file(&name, options)?;
                         output.write_all(&repaired)?;
@@ -217,21 +242,112 @@ pub(crate) fn fix(
     Ok(())
 }
 
+fn classify_document(
+    path: &str,
+    opf_path: &str,
+    manifest: &ManifestDocuments,
+) -> Option<DocumentKind> {
+    if path == "mimetype" || path.ends_with('/') {
+        None
+    } else if path == opf_path {
+        Some(DocumentKind::Package)
+    } else if manifest.xhtml.contains(path) {
+        Some(DocumentKind::Xhtml)
+    } else if manifest.ncx.contains(path) {
+        Some(DocumentKind::Ncx)
+    } else if is_xhtml(path) {
+        Some(DocumentKind::Xhtml)
+    } else if is_ncx(path) {
+        Some(DocumentKind::Ncx)
+    } else {
+        None
+    }
+}
+
 fn is_xhtml(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("xhtml")
-        })
+    !path.ends_with('/')
+        && Path::new(path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("html")
+                    || extension.eq_ignore_ascii_case("xhtml")
+                    || extension.eq_ignore_ascii_case("htm")
+                    || extension.eq_ignore_ascii_case("xht")
+            })
+}
+
+fn is_ncx(path: &str) -> bool {
+    !path.ends_with('/')
+        && Path::new(path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("ncx"))
 }
 
 fn is_element(name: &OwnedName, local: &str, namespace: &str) -> bool {
     name.local_name == local && name.namespace.as_deref().is_none_or(|ns| ns == namespace)
 }
 
+fn collect_manifest_documents(
+    opf_path: &str,
+    content: impl Read,
+) -> Result<ManifestDocuments, FixError> {
+    let mut documents = ManifestDocuments::default();
+    let mut bases = vec![encode_archive_path(opf_path)];
+    let mut in_manifest = false;
+    for event in xml_events(opf_path, content, false) {
+        match event? {
+            XmlEvent::StartElement {
+                name, attributes, ..
+            } => {
+                let base = child_base(bases.last().unwrap(), &attributes);
+                if bases.len() == 2 && is_element(&name, "manifest", OPF) {
+                    in_manifest = true;
+                } else if in_manifest && is_element(&name, "item", OPF) {
+                    let href = attributes
+                        .iter()
+                        .find(|a| a.name.local_name == "href" && a.name.namespace.is_none());
+                    let media_type = attributes
+                        .iter()
+                        .find(|a| a.name.local_name == "media-type" && a.name.namespace.is_none());
+                    if let (Some(href), Some(media_type)) = (href, media_type) {
+                        let href = href.value.trim();
+                        if !href.is_empty() {
+                            if let Some(resolved) =
+                                resolve_local(&base, href).and_then(|path| decode_uri(&path))
+                            {
+                                if !resolved.ends_with('/') {
+                                    let essence =
+                                        media_type.value.split(';').next().map_or("", str::trim);
+                                    if essence.eq_ignore_ascii_case("application/xhtml+xml") {
+                                        documents.xhtml.insert(resolved);
+                                    } else if essence
+                                        .eq_ignore_ascii_case("application/x-dtbncx+xml")
+                                    {
+                                        documents.ncx.insert(resolved);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                bases.push(base);
+            }
+            XmlEvent::EndElement { name } => {
+                bases.pop();
+                if bases.len() == 2 && is_element(&name, "manifest", OPF) {
+                    in_manifest = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(documents)
+}
+
 fn collect_body_id(path: &str, content: impl Read) -> Result<Option<String>, FixError> {
-    for event in xml_events(path, content) {
+    for event in xml_events(path, content, true) {
         if let XmlEvent::StartElement {
             name, attributes, ..
         } = event?
@@ -251,7 +367,7 @@ fn collect_body_id(path: &str, content: impl Read) -> Result<Option<String>, Fix
 }
 
 fn get_opf_filename(content: &[u8]) -> Result<String, FixError> {
-    let events = parse("META-INF/container.xml", content)?;
+    let events = parse("META-INF/container.xml", content, false)?;
     let mut candidates = Vec::new();
     let mut in_rootfiles = false;
     for event in events {
@@ -289,14 +405,18 @@ fn process_document(
     path: &str,
     content: &[u8],
     body_ids: &HashMap<String, String>,
-    is_package: bool,
+    kind: DocumentKind,
     language: &str,
 ) -> Result<Option<Vec<u8>>, FixError> {
-    let mut events = parse(path, content)?;
-    let mut changed = if is_package {
-        repair_language(path, &mut events, language)?
-    } else {
-        repair_xhtml(path, &mut events, body_ids)
+    let mut events = parse(path, content, kind == DocumentKind::Xhtml)?;
+    let mut changed = match kind {
+        DocumentKind::Package => {
+            let language_changed = repair_language(path, &mut events, language)?;
+            let guide_changed = repair_package_guide(path, &mut events, body_ids);
+            language_changed || guide_changed
+        }
+        DocumentKind::Xhtml => repair_xhtml(path, &mut events, body_ids),
+        DocumentKind::Ncx => repair_ncx(path, &mut events, body_ids),
     };
     // The parser decodes supported encodings without replacement characters.
     // Any serialized document is explicitly emitted as UTF-8.
@@ -304,7 +424,7 @@ fn process_document(
         changed |= !encoding.eq_ignore_ascii_case("utf-8");
         *encoding = "UTF-8".to_owned();
     }
-    if !is_package {
+    if kind == DocumentKind::Xhtml {
         changed |= !content
             .strip_prefix(b"\xef\xbb\xbf")
             .unwrap_or(content)
@@ -329,6 +449,17 @@ fn process_document(
     Ok(Some(result))
 }
 
+fn child_base(parent_base: &str, attributes: &[xml::attribute::OwnedAttribute]) -> String {
+    attributes
+        .iter()
+        .find(|a| a.name.local_name == "base" && a.name.namespace.as_deref() == Some(XML))
+        .map(|a| {
+            let value = a.value.trim();
+            resolve_local(parent_base, value).unwrap_or_else(|| format!("external:{value}"))
+        })
+        .unwrap_or_else(|| parent_base.to_owned())
+}
+
 fn repair_xhtml(path: &str, events: &mut Vec<XmlEvent>, bodies: &HashMap<String, String>) -> bool {
     let mut changed = false;
     // ZIP entry names are decoded filenames, not URI references. Escape them
@@ -346,8 +477,9 @@ fn repair_xhtml(path: &str, events: &mut Vec<XmlEvent>, bodies: &HashMap<String,
                         .iter()
                         .find(|a| a.name.local_name == "href" && a.name.namespace.is_none())
                         .map(|a| {
-                            resolve_local(&archive_base, &a.value)
-                                .unwrap_or_else(|| format!("external:{}", a.value))
+                            let value = a.value.trim();
+                            resolve_local(&archive_base, value)
+                                .unwrap_or_else(|| format!("external:{value}"))
                         });
                 }
             }
@@ -376,17 +508,7 @@ fn repair_xhtml(path: &str, events: &mut Vec<XmlEvent>, bodies: &HashMap<String,
                     changed = true;
                     return false;
                 }
-                let parent_base = bases.last().unwrap();
-                let base = attributes
-                    .iter()
-                    .find(|a| {
-                        a.name.local_name == "base" && a.name.namespace.as_deref() == Some(XML)
-                    })
-                    .map(|a| {
-                        resolve_local(parent_base, &a.value)
-                            .unwrap_or_else(|| format!("external:{}", a.value))
-                    })
-                    .unwrap_or_else(|| parent_base.clone());
+                let base = child_base(bases.last().unwrap(), attributes);
                 if is_element(name, "a", XHTML) || is_element(name, "area", XHTML) {
                     for attribute in attributes
                         .iter_mut()
@@ -412,6 +534,78 @@ fn repair_xhtml(path: &str, events: &mut Vec<XmlEvent>, bodies: &HashMap<String,
         }
         true
     });
+    changed
+}
+
+fn repair_ncx(path: &str, events: &mut [XmlEvent], bodies: &HashMap<String, String>) -> bool {
+    let mut changed = false;
+    let mut bases = vec![encode_archive_path(path)];
+    for event in events.iter_mut() {
+        match event {
+            XmlEvent::StartElement {
+                name, attributes, ..
+            } => {
+                let base = child_base(bases.last().unwrap(), attributes);
+                if is_element(name, "content", NCX) {
+                    for attribute in attributes
+                        .iter_mut()
+                        .filter(|a| a.name.local_name == "src" && a.name.namespace.is_none())
+                    {
+                        if let Some(target) = repaired_link(&base, &attribute.value, bodies) {
+                            attribute.value = target;
+                            changed = true;
+                        }
+                    }
+                }
+                bases.push(base);
+            }
+            XmlEvent::EndElement { .. } => {
+                bases.pop();
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+fn repair_package_guide(
+    path: &str,
+    events: &mut [XmlEvent],
+    bodies: &HashMap<String, String>,
+) -> bool {
+    let mut changed = false;
+    let mut bases = vec![encode_archive_path(path)];
+    let mut guide_depth = 0usize;
+    for event in events.iter_mut() {
+        match event {
+            XmlEvent::StartElement {
+                name, attributes, ..
+            } => {
+                let base = child_base(bases.last().unwrap(), attributes);
+                if is_element(name, "guide", OPF) {
+                    guide_depth += 1;
+                } else if guide_depth > 0 && is_element(name, "reference", OPF) {
+                    for attribute in attributes
+                        .iter_mut()
+                        .filter(|a| a.name.local_name == "href" && a.name.namespace.is_none())
+                    {
+                        if let Some(target) = repaired_link(&base, &attribute.value, bodies) {
+                            attribute.value = target;
+                            changed = true;
+                        }
+                    }
+                }
+                bases.push(base);
+            }
+            XmlEvent::EndElement { name } => {
+                if guide_depth > 0 && is_element(name, "guide", OPF) {
+                    guide_depth -= 1;
+                }
+                bases.pop();
+            }
+            _ => {}
+        }
+    }
     changed
 }
 
@@ -488,7 +682,7 @@ fn resolve_local(base: &str, reference: &str) -> Option<String> {
 }
 
 fn repaired_link(base: &str, href: &str, bodies: &HashMap<String, String>) -> Option<String> {
-    let (reference, fragment) = href.split_once('#')?;
+    let (reference, fragment) = href.trim().split_once('#')?;
     let target = decode_uri(&resolve_local(base, reference)?)?;
     if bodies.get(&target)? != &decode_uri(fragment)? {
         return None;
@@ -609,15 +803,15 @@ mod tests {
             .iter()
             .map(|(path, id)| (path.to_string(), id.to_string()))
             .collect();
-        let result = process_document(path, text.as_bytes(), &bodies, false, "en")
+        let result = process_document(path, text.as_bytes(), &bodies, DocumentKind::Xhtml, "en")
             .unwrap()
             .unwrap_or_else(|| text.as_bytes().to_vec());
-        parse(path, &result).expect("repaired XHTML must be valid XML");
+        parse(path, &result, true).expect("repaired XHTML must be valid XML");
         result
     }
 
     fn hrefs(content: &[u8]) -> Vec<String> {
-        parse("test.xhtml", content)
+        parse("test.xhtml", content, true)
             .unwrap()
             .into_iter()
             .filter_map(|event| {
@@ -639,7 +833,7 @@ mod tests {
             r#"<html xmlns="{XHTML}" xmlns:epub="http://www.idpf.org/2007/ops"><body><img/><!--keep--><img src="cover.png"/><span epub:type="pagebreak"/><script><![CDATA[a < b]]></script></body></html>"#
         );
         let output = repair("nav.xhtml", &input, &[]);
-        let events = parse("nav.xhtml", &output).unwrap();
+        let events = parse("nav.xhtml", &output, true).unwrap();
         assert_eq!(events.iter().filter(|event| matches!(event, XmlEvent::StartElement { name, .. } if name.local_name == "img")).count(), 1);
         assert!(events
             .iter()
@@ -696,11 +890,15 @@ mod tests {
     #[test]
     fn unchanged_documents_are_byte_preserved() {
         let content = b"<?xml version='1.0'?><html><body><img src='cover.png'/></body></html>";
-        assert!(
-            process_document("chapter.xhtml", content, &HashMap::new(), false, "en")
-                .unwrap()
-                .is_none()
-        );
+        assert!(process_document(
+            "chapter.xhtml",
+            content,
+            &HashMap::new(),
+            DocumentKind::Xhtml,
+            "en"
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[test]
@@ -711,9 +909,11 @@ mod tests {
             &[("chapter.xhtml", "body")],
         );
         let bodies = HashMap::from([("chapter.xhtml".to_string(), "body".to_string())]);
-        assert!(process_document("nav.xhtml", &output, &bodies, false, "en")
-            .unwrap()
-            .is_none());
+        assert!(
+            process_document("nav.xhtml", &output, &bodies, DocumentKind::Xhtml, "en")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -723,9 +923,14 @@ mod tests {
             b"<?xml version='1.0' encoding='bogus'?><html/>",
             b"<html><body><img></body></html>",
         ] {
-            assert!(
-                process_document("chapter.xhtml", content, &HashMap::new(), false, "en").is_err()
-            );
+            assert!(process_document(
+                "chapter.xhtml",
+                content,
+                &HashMap::new(),
+                DocumentKind::Xhtml,
+                "en"
+            )
+            .is_err());
         }
     }
 
@@ -734,31 +939,47 @@ mod tests {
         let text = "<?xml version='1.0' encoding='UTF-16'?><html><body>café 日本語</body></html>";
         let mut content = vec![0xff, 0xfe];
         content.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-        let output = process_document("chapter.xhtml", &content, &HashMap::new(), false, "en")
-            .unwrap()
-            .unwrap();
+        let output = process_document(
+            "chapter.xhtml",
+            &content,
+            &HashMap::new(),
+            DocumentKind::Xhtml,
+            "en",
+        )
+        .unwrap()
+        .unwrap();
         assert!(String::from_utf8(output.clone())
             .unwrap()
             .contains("café 日本語"));
-        parse("chapter.xhtml", &output).unwrap();
+        parse("chapter.xhtml", &output, true).unwrap();
     }
 
     #[test]
     fn missing_language_gets_a_bound_namespace_and_selected_fallback() {
         let input = format!(r#"<package xmlns="{OPF}"><metadata/></package>"#);
-        let output = process_document("content.opf", input.as_bytes(), &HashMap::new(), true, "fr")
-            .unwrap()
-            .unwrap();
-        let events = parse("content.opf", &output).unwrap();
+        let output = process_document(
+            "content.opf",
+            input.as_bytes(),
+            &HashMap::new(),
+            DocumentKind::Package,
+            "fr",
+        )
+        .unwrap()
+        .unwrap();
+        let events = parse("content.opf", &output, false).unwrap();
         assert!(events.iter().any(|event| matches!(event, XmlEvent::StartElement { name, .. } if name.local_name == "language" && name.namespace.as_deref() == Some(DC))));
         assert!(events
             .iter()
             .any(|event| matches!(event, XmlEvent::Characters(text) if text == "fr")));
-        assert!(
-            process_document("content.opf", &output, &HashMap::new(), true, "fr")
-                .unwrap()
-                .is_none()
-        );
+        assert!(process_document(
+            "content.opf",
+            &output,
+            &HashMap::new(),
+            DocumentKind::Package,
+            "fr"
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[test]
@@ -766,9 +987,15 @@ mod tests {
         let input = format!(
             r#"<package xmlns="{OPF}" xmlns:dc="{DC}"><metadata><dc:language> fr-CA </dc:language><dc:language>invalid</dc:language><dc:title xml:lang="fr">Titre</dc:title></metadata></package>"#
         );
-        let output = process_document("content.opf", input.as_bytes(), &HashMap::new(), true, "de")
-            .unwrap()
-            .unwrap();
+        let output = process_document(
+            "content.opf",
+            input.as_bytes(),
+            &HashMap::new(),
+            DocumentKind::Package,
+            "de",
+        )
+        .unwrap()
+        .unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains(">fr-CA</dc:language>"));
         assert!(output.contains(">de</dc:language>"));
@@ -787,7 +1014,11 @@ mod tests {
     fn recognizes_uppercase_document_extensions() {
         assert!(is_xhtml("text/CHAPTER.XHTML"));
         assert!(is_xhtml("text/CHAPTER.HTML"));
+        assert!(is_xhtml("text/CHAPTER.HTM"));
+        assert!(is_xhtml("text/CHAPTER.XHT"));
+        assert!(is_ncx("OEBPS/TOC.NCX"));
         assert!(!is_xhtml("image.png"));
+        assert!(!is_ncx("OEBPS/nav.xhtml"));
     }
 
     #[test]
@@ -848,10 +1079,17 @@ mod tests {
     fn unknown_entities_remain_errors() {
         assert!(parse(
             "chapter.xhtml",
-            b"<html><body>&notAnXhtmlEntity;</body></html>"
+            b"<html><body>&notAnXhtmlEntity;</body></html>",
+            true
         )
         .is_err());
-        assert!(parse("content.opf", b"<package>&nbsp;</package>").is_err());
+        assert!(parse("content.opf", b"<package>&nbsp;</package>", false).is_err());
+        assert!(parse(
+            "toc.ncx",
+            br#"<!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN" "http://www.daisy.org/z3986/2005/ncx-2005-1.dtd"><ncx>&nbsp;</ncx>"#,
+            false
+        )
+        .is_err());
     }
 
     #[test]
@@ -910,7 +1148,7 @@ mod tests {
     #[test]
     fn html5_only_entities_are_not_added_to_xhtml_dtds() {
         let input = br#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd"><html><body>&NotEqualTilde;</body></html>"#;
-        assert!(parse("chapter.xhtml", input).is_err());
+        assert!(parse("chapter.xhtml", input, true).is_err());
     }
     #[test]
     fn dot_directory_bases_keep_their_directory_semantics() {
@@ -965,5 +1203,167 @@ mod tests {
                 "{directory}"
             );
         }
+    }
+
+    #[test]
+    fn ncx_content_links_strip_matching_body_fragments_and_preserve_others() {
+        let input = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="{NCX}" version="2005-1">
+  <navMap>
+    <navPoint id="np1"><content src="text/ch%201.htm#body1"/></navPoint>
+    <navPoint id="np2"><content src="text/ch%201.htm#section1"/></navPoint>
+    <navPoint id="np3" xml:base="text/"><content src="ch2.xhtml#body2"/></navPoint>
+    <navPoint id="np4"><content src="https://example.com/ch2.xhtml#body2"/></navPoint>
+  </navMap>
+</ncx>"#
+        );
+        let bodies = HashMap::from([
+            ("OEBPS/text/ch 1.htm".to_owned(), "body1".to_owned()),
+            ("OEBPS/text/ch2.xhtml".to_owned(), "body2".to_owned()),
+        ]);
+        let output = process_document(
+            "OEBPS/toc.ncx",
+            input.as_bytes(),
+            &bodies,
+            DocumentKind::Ncx,
+            "en",
+        )
+        .unwrap()
+        .unwrap();
+        let srcs: Vec<String> = parse("OEBPS/toc.ncx", &output, false)
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event {
+                XmlEvent::StartElement {
+                    name, attributes, ..
+                } if name.local_name == "content" => attributes
+                    .into_iter()
+                    .find(|a| a.name.local_name == "src")
+                    .map(|a| a.value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            srcs,
+            [
+                "text/ch%201.htm",
+                "text/ch%201.htm#section1",
+                "ch2.xhtml",
+                "https://example.com/ch2.xhtml#body2",
+            ]
+        );
+        assert!(
+            process_document("OEBPS/toc.ncx", &output, &bodies, DocumentKind::Ncx, "en")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn opf_guide_references_strip_matching_body_fragments() {
+        let input = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="{OPF}" xmlns:dc="{DC}">
+  <metadata><dc:language>xx-INVALID</dc:language></metadata>
+  <manifest>
+    <item id="ch1" href="text/ch1.htm" media-type="application/xhtml+xml"/>
+  </manifest>
+  <reference type="other" href="text/ch1.htm#body1"/>
+  <guide xml:base="text/">
+    <reference type="text" title="Start" href=" ch1.htm#body1 "/>
+    <reference type="toc" title="Section" href="ch1.htm#sec1"/>
+  </guide>
+</package>"#
+        );
+        let bodies = HashMap::from([("OEBPS/text/ch1.htm".to_owned(), "body1".to_owned())]);
+        let output = process_document(
+            "OEBPS/content.opf",
+            input.as_bytes(),
+            &bodies,
+            DocumentKind::Package,
+            "en",
+        )
+        .unwrap()
+        .unwrap();
+        let events = parse("OEBPS/content.opf", &output, false).unwrap();
+        let mut in_guide = false;
+        let mut guide_hrefs = Vec::new();
+        let mut outside_hrefs = Vec::new();
+        for event in &events {
+            match event {
+                XmlEvent::StartElement { name, .. } if name.local_name == "guide" => {
+                    in_guide = true
+                }
+                XmlEvent::EndElement { name } if name.local_name == "guide" => in_guide = false,
+                XmlEvent::StartElement {
+                    name, attributes, ..
+                } if name.local_name == "reference" => {
+                    if let Some(href) = attributes.iter().find(|a| a.name.local_name == "href") {
+                        if in_guide {
+                            guide_hrefs.push(href.value.clone());
+                        } else {
+                            outside_hrefs.push(href.value.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(guide_hrefs, ["ch1.htm", "ch1.htm#sec1"]);
+        assert_eq!(outside_hrefs, ["text/ch1.htm#body1"]);
+        assert!(String::from_utf8(output.clone())
+            .unwrap()
+            .contains("<dc:language>en</dc:language>"));
+        assert!(process_document(
+            "OEBPS/content.opf",
+            &output,
+            &bodies,
+            DocumentKind::Package,
+            "en"
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn manifest_discovers_xhtml_and_ncx_with_relative_encoded_paths() {
+        let opf = format!(
+            r#"<package xmlns="{OPF}">
+  <metadata><manifest xmlns=""><item href="ignored.xml" media-type="application/xhtml+xml"/></manifest></metadata>
+  <manifest xml:base="content/">
+    <item id="ch1" href="Part%201/chapter.xml" media-type="APPLICATION/XHTML+XML; charset=utf-8"/>
+    <item id="toc" href="../toc.html" media-type="application/x-dtbncx+xml"/>
+    <item id="empty" href="   " media-type="application/xhtml+xml"/>
+    <item id="dir" href="chapters/" media-type="application/xhtml+xml"/>
+    <item id="img" href="cover.png" media-type="image/png"/>
+    <item id="ext" href="https://example.com/a.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+</package>"#
+        );
+        let manifest = collect_manifest_documents("OEBPS/content.opf", opf.as_bytes()).unwrap();
+        assert_eq!(
+            manifest.xhtml,
+            HashSet::from(["OEBPS/content/Part 1/chapter.xml".to_owned()])
+        );
+        assert_eq!(manifest.ncx, HashSet::from(["OEBPS/toc.html".to_owned()]));
+        assert_eq!(
+            classify_document("OEBPS/toc.html", "OEBPS/content.opf", &manifest),
+            Some(DocumentKind::Ncx)
+        );
+        assert_eq!(
+            classify_document("OEBPS/content.opf", "OEBPS/content.opf", &manifest),
+            Some(DocumentKind::Package)
+        );
+        assert_eq!(
+            classify_document("OEBPS/dir.htm/", "OEBPS/content.opf", &manifest),
+            None
+        );
+        assert_eq!(
+            classify_document("mimetype", "OEBPS/content.opf", &manifest),
+            None
+        );
+        assert!(!is_xhtml("OEBPS/dir.htm/"));
+        assert!(!is_ncx("OEBPS/dir.ncx/"));
     }
 }

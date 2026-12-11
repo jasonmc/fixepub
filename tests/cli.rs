@@ -352,3 +352,136 @@ fn cli_preserves_literal_archive_path_characters_during_link_repair() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn cli_repairs_ncx_opf_guide_htm_and_manifest_declared_xhtml() -> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let input = temp.path().join("epub2.epub");
+    {
+        let mut writer = ZipWriter::new(File::create(&input)?);
+        let options = SimpleFileOptions::default();
+
+        writer.start_file("META-INF/container.xml", options)?;
+        writer.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<container><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+        )?;
+
+        writer.start_file("OEBPS/content.opf", options)?;
+        writer.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <metadata><dc:language>en</dc:language></metadata>
+  <manifest>
+    <item id="ch1" href="text/ch1.htm" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="text/ch2.xml" media-type="application/xhtml+xml"/>
+    <item id="ncx" href="toc.xml" media-type="application/x-dtbncx+xml"/>
+    <item id="ncx2" href="unchanged.ncx" media-type="application/x-dtbncx+xml"/>
+  </manifest>
+  <guide>
+    <reference type="text" title="Start" href="text/ch1.htm#ch1-body"/>
+    <reference type="notes" title="Notes" href="text/ch2.xml#note1"/>
+  </guide>
+</package>"#,
+        )?;
+
+        writer.add_directory("OEBPS/text.htm/", options)?;
+
+        writer.start_file("OEBPS/toc.xml", options)?;
+        writer.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap>
+    <navPoint id="p1"><content src="text/ch1.htm#ch1-body"/></navPoint>
+    <navPoint id="p2"><content src="text/ch2.xml#ch2-body"/></navPoint>
+    <navPoint id="p3"><content src="text/ch2.xml#note1"/></navPoint>
+  </navMap>
+</ncx>"#,
+        )?;
+
+        let unchanged_ncx = br#"<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><navMap><navPoint id="p1"><content src="text/ch2.xml#note1"/></navPoint></navMap></ncx>"#;
+        writer.start_file("OEBPS/unchanged.ncx", options)?;
+        writer.write_all(unchanged_ncx)?;
+
+        writer.start_file("OEBPS/text/ch1.htm", options)?;
+        writer.write_all(
+            br#"<html xmlns="http://www.w3.org/1999/xhtml"><body id="ch1-body"><p>One</p><img/></body></html>"#,
+        )?;
+
+        writer.start_file("OEBPS/text/ch2.xml", options)?;
+        writer.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml"><body id="ch2-body"><p id="note1">A&nbsp;B</p><a href="ch1.htm#ch1-body">Back</a></body></html>"#,
+        )?;
+
+        writer.finish()?;
+    }
+
+    assert_cmd::Command::cargo_bin("fixepub")?
+        .arg(&input)
+        .assert()
+        .success();
+
+    let mut archive = ZipArchive::new(File::open(temp.path().join("epub2-fixed.epub"))?)?;
+
+    let mut ncx = String::new();
+    archive.by_name("OEBPS/toc.xml")?.read_to_string(&mut ncx)?;
+    assert!(ncx.contains(r#"src="text/ch1.htm""#), "{ncx}");
+    assert!(ncx.contains(r#"src="text/ch2.xml""#), "{ncx}");
+    assert!(ncx.contains(r#"src="text/ch2.xml#note1""#), "{ncx}");
+    assert!(!ncx.contains("#ch1-body"), "{ncx}");
+    assert!(!ncx.contains("#ch2-body"), "{ncx}");
+
+    let mut unchanged = Vec::new();
+    archive
+        .by_name("OEBPS/unchanged.ncx")?
+        .read_to_end(&mut unchanged)?;
+    assert_eq!(
+        unchanged,
+        br#"<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><navMap><navPoint id="p1"><content src="text/ch2.xml#note1"/></navPoint></navMap></ncx>"#
+    );
+
+    let mut opf = Vec::new();
+    archive
+        .by_name("OEBPS/content.opf")?
+        .read_to_end(&mut opf)?;
+    let mut in_guide = false;
+    let mut guide_hrefs = Vec::new();
+    for event in xml::EventReader::new(opf.as_slice()) {
+        match event? {
+            xml::reader::XmlEvent::StartElement { name, .. } if name.local_name == "guide" => {
+                in_guide = true
+            }
+            xml::reader::XmlEvent::EndElement { name } if name.local_name == "guide" => {
+                in_guide = false
+            }
+            xml::reader::XmlEvent::StartElement {
+                name, attributes, ..
+            } if in_guide && name.local_name == "reference" => {
+                if let Some(href) = attributes.iter().find(|a| a.name.local_name == "href") {
+                    guide_hrefs.push(href.value.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(guide_hrefs, ["text/ch1.htm", "text/ch2.xml#note1"]);
+
+    let mut ch1 = String::new();
+    archive
+        .by_name("OEBPS/text/ch1.htm")?
+        .read_to_string(&mut ch1)?;
+    assert!(ch1.starts_with(r#"<?xml version="1.0" encoding="UTF-8"?>"#));
+    assert!(!ch1.contains("<img"), "{ch1}");
+
+    let mut ch2 = String::new();
+    archive
+        .by_name("OEBPS/text/ch2.xml")?
+        .read_to_string(&mut ch2)?;
+    assert!(ch2.contains("A\u{a0}B"), "{ch2}");
+    assert!(ch2.contains(r#"href="ch1.htm""#), "{ch2}");
+    assert!(!ch2.contains("#ch1-body"), "{ch2}");
+
+    Ok(())
+}

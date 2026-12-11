@@ -712,8 +712,64 @@ fn element_end(events: &[XmlEvent], start: usize) -> usize {
     unreachable!("parsed XML has balanced elements")
 }
 
+pub(crate) fn validate_language(value: &str) -> Result<(), String> {
+    let tag = LanguageTag::parse(value).map_err(|error| error.to_string())?;
+    tag.validate().map_err(|error| error.to_string())?;
+    let serialized = tag.as_str();
+    let primary = tag.primary_language();
+    let private_use_primary = primary.len() == 3
+        && matches!(
+            primary.to_ascii_lowercase().as_bytes(),
+            [b'q', b'a'..=b't', b'a'..=b'z']
+        );
+    let non_specific = serialized.starts_with("x-")
+        || serialized.starts_with("X-")
+        || serialized.eq_ignore_ascii_case("i-default")
+        || primary.eq_ignore_ascii_case("und")
+        || primary.eq_ignore_ascii_case("zxx")
+        || primary.eq_ignore_ascii_case("mis")
+        || primary.eq_ignore_ascii_case("mul")
+        || private_use_primary;
+    if non_specific {
+        return Err(format!(
+            "language tag '{value}' does not identify a specific language"
+        ));
+    }
+    Ok(())
+}
+
 fn valid_language(value: &str) -> bool {
-    LanguageTag::parse(value).is_ok_and(|tag| tag.validate().is_ok())
+    validate_language(value).is_ok()
+}
+
+fn repair_language_element(
+    events: &[XmlEvent],
+    start: usize,
+    end: usize,
+    fallback: &str,
+    replacements: &mut Vec<(usize, usize, Vec<XmlEvent>)>,
+) {
+    let value: String = events[start + 1..end]
+        .iter()
+        .filter_map(|event| match event {
+            XmlEvent::Characters(text) | XmlEvent::Whitespace(text) | XmlEvent::CData(text) => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    if !valid_language(&value) {
+        let replacement = if valid_language(value.trim()) {
+            value.trim()
+        } else {
+            fallback
+        };
+        replacements.push((
+            start + 1,
+            end,
+            vec![XmlEvent::Characters(replacement.to_owned())],
+        ));
+    }
 }
 
 fn repair_language(
@@ -732,32 +788,37 @@ fn repair_language(
     let metadata_end = element_end(events, metadata_start);
     let mut replacements = Vec::new();
     let mut found = false;
+    let mut dc_metadata_end = None;
     let mut i = metadata_start + 1;
     while i < metadata_end {
         if let XmlEvent::StartElement { name, .. } = &events[i] {
             let end = element_end(events, i);
             if is_element(name, "language", DC) {
                 found = true;
-                let value: String = events[i + 1..end]
-                    .iter()
-                    .filter_map(|event| match event {
-                        XmlEvent::Characters(text)
-                        | XmlEvent::Whitespace(text)
-                        | XmlEvent::CData(text) => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                if !valid_language(&value) {
-                    let replacement = if valid_language(value.trim()) {
-                        value.trim()
+                repair_language_element(events, i, end, fallback, &mut replacements);
+            } else if is_element(name, "dc-metadata", OPF) {
+                dc_metadata_end.get_or_insert(end);
+                let mut child = i + 1;
+                while child < end {
+                    if let XmlEvent::StartElement {
+                        name: child_name, ..
+                    } = &events[child]
+                    {
+                        let child_end = element_end(events, child);
+                        if is_element(child_name, "language", DC) {
+                            found = true;
+                            repair_language_element(
+                                events,
+                                child,
+                                child_end,
+                                fallback,
+                                &mut replacements,
+                            );
+                        }
+                        child = child_end + 1;
                     } else {
-                        fallback
-                    };
-                    replacements.push((
-                        i + 1,
-                        end,
-                        vec![XmlEvent::Characters(replacement.to_owned())],
-                    ));
+                        child += 1;
+                    }
                 }
             }
             i = end + 1;
@@ -773,9 +834,10 @@ fn repair_language(
             namespace: Some(DC.to_owned()),
             prefix: Some("dc".to_owned()),
         };
+        let insert_at = dc_metadata_end.unwrap_or(metadata_end);
         replacements.push((
-            metadata_end,
-            metadata_end,
+            insert_at,
+            insert_at,
             vec![
                 XmlEvent::StartElement {
                     name: name.clone(),
@@ -1365,5 +1427,168 @@ mod tests {
         );
         assert!(!is_xhtml("OEBPS/dir.htm/"));
         assert!(!is_ncx("OEBPS/dir.ncx/"));
+    }
+
+    #[test]
+    fn non_specific_and_private_use_languages_are_repaired() {
+        for tag in [
+            "und",
+            "UND",
+            "und-Latn",
+            "zxx",
+            "mis",
+            "mul",
+            "x-unknown",
+            "X-Custom",
+            "qaa",
+            "QAA-Latn",
+            "qtz",
+            "i-default",
+            "I-DEFAULT",
+        ] {
+            assert!(validate_language(tag).is_err(), "{tag}");
+            let input = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><package xmlns="{OPF}" xmlns:dc="{DC}"><metadata><dc:language>{tag}</dc:language></metadata></package>"#
+            );
+            let output = process_document(
+                "content.opf",
+                input.as_bytes(),
+                &HashMap::new(),
+                DocumentKind::Package,
+                "en",
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                String::from_utf8(output)
+                    .unwrap()
+                    .contains("<dc:language>en</dc:language>"),
+                "{tag}"
+            );
+        }
+
+        for tag in [
+            "en",
+            "en-x-custom",
+            "fr-CA",
+            "ja",
+            "zh-Hans",
+            "ru",
+            "ko",
+            "he",
+            "la",
+            "qua",
+        ] {
+            assert!(validate_language(tag).is_ok(), "{tag}");
+            let input = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><package xmlns="{OPF}" xmlns:dc="{DC}"><metadata><dc:language>{tag}</dc:language></metadata></package>"#
+            );
+            assert!(
+                process_document(
+                    "content.opf",
+                    input.as_bytes(),
+                    &HashMap::new(),
+                    DocumentKind::Package,
+                    "en",
+                )
+                .unwrap()
+                .is_none(),
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn epub2_dc_metadata_language_is_preserved_repaired_and_inserted_in_place() {
+        let valid = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><package xmlns="{OPF}"><metadata><dc-metadata xmlns:dc="{DC}"><dc:title>Book</dc:title><dc:language>fr</dc:language></dc-metadata><x-metadata/></metadata></package>"#
+        );
+        assert!(process_document(
+            "content.opf",
+            valid.as_bytes(),
+            &HashMap::new(),
+            DocumentKind::Package,
+            "en",
+        )
+        .unwrap()
+        .is_none());
+
+        let undetermined = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><package xmlns="{OPF}"><metadata><dc-metadata xmlns:dc="{DC}"><dc:language>und</dc:language><dc:language> fr-CA </dc:language></dc-metadata></metadata></package>"#
+        );
+        let repaired = process_document(
+            "content.opf",
+            undetermined.as_bytes(),
+            &HashMap::new(),
+            DocumentKind::Package,
+            "de",
+        )
+        .unwrap()
+        .unwrap();
+        let repaired_events = parse("content.opf", &repaired, false).unwrap();
+        let lang_count = repaired_events
+            .iter()
+            .filter(|e| matches!(e, XmlEvent::StartElement { name, .. } if is_element(name, "language", DC)))
+            .count();
+        assert_eq!(lang_count, 2);
+        let repaired_str = String::from_utf8(repaired.clone()).unwrap();
+        assert!(repaired_str.contains("<dc:language>de</dc:language>"));
+        assert!(repaired_str.contains("<dc:language>fr-CA</dc:language>"));
+        assert!(process_document(
+            "content.opf",
+            &repaired,
+            &HashMap::new(),
+            DocumentKind::Package,
+            "de",
+        )
+        .unwrap()
+        .is_none());
+
+        let missing = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><package xmlns="{OPF}"><metadata><dc-metadata/><x-metadata/></metadata></package>"#
+        );
+        let inserted = process_document(
+            "content.opf",
+            missing.as_bytes(),
+            &HashMap::new(),
+            DocumentKind::Package,
+            "es",
+        )
+        .unwrap()
+        .unwrap();
+        let inserted_events = parse("content.opf", &inserted, false).unwrap();
+        let mut in_dc_metadata = false;
+        let mut lang_inside_dc_metadata = false;
+        for event in &inserted_events {
+            match event {
+                XmlEvent::StartElement { name, .. } if is_element(name, "dc-metadata", OPF) => {
+                    in_dc_metadata = true
+                }
+                XmlEvent::EndElement { name } if is_element(name, "dc-metadata", OPF) => {
+                    in_dc_metadata = false
+                }
+                XmlEvent::StartElement { name, .. } if is_element(name, "language", DC) => {
+                    assert!(
+                        in_dc_metadata,
+                        "expected inserted dc:language inside dc-metadata"
+                    );
+                    lang_inside_dc_metadata = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(lang_inside_dc_metadata);
+        assert!(String::from_utf8(inserted.clone())
+            .unwrap()
+            .contains(">es</dc:language>"));
+        assert!(process_document(
+            "content.opf",
+            &inserted,
+            &HashMap::new(),
+            DocumentKind::Package,
+            "es",
+        )
+        .unwrap()
+        .is_none());
     }
 }

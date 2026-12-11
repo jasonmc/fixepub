@@ -222,13 +222,18 @@ fn overwrite_requires_force_and_language_can_be_selected() -> Result<(), Box<dyn
 
 #[test]
 fn cli_rejects_no_inputs_and_invalid_language() -> Result<(), Box<dyn Error>> {
-    assert_cmd::Command::cargo_bin("fixepub")?
-        .assert()
-        .failure();
-    assert_cmd::Command::cargo_bin("fixepub")?
-        .args(["--language", "invalid", "missing.epub"])
-        .assert()
-        .failure();
+    assert_cmd::Command::cargo_bin("fixepub")?.assert().code(2);
+    for bad in ["invalid", "und", "zxx", "x-custom", "qaa"] {
+        let output = assert_cmd::Command::cargo_bin("fixepub")?
+            .args(["--language", bad, "missing.epub"])
+            .assert()
+            .code(2)
+            .get_output()
+            .stderr
+            .clone();
+        let stderr = String::from_utf8_lossy(&output);
+        assert!(stderr.contains("--language"), "{bad}: {stderr}");
+    }
     Ok(())
 }
 
@@ -483,5 +488,44 @@ fn cli_repairs_ncx_opf_guide_htm_and_manifest_declared_xhtml() -> Result<(), Box
     assert!(ch2.contains(r#"href="ch1.htm""#), "{ch2}");
     assert!(!ch2.contains("#ch1-body"), "{ch2}");
 
+    Ok(())
+}
+
+#[test]
+fn cli_repairs_undetermined_language_inside_epub2_dc_metadata() -> Result<(), Box<dyn Error>> {
+    let temp = tempdir()?;
+    let input = temp.path().join("epub2-lang.epub");
+    {
+        let mut writer = ZipWriter::new(File::create(&input)?);
+        let options = SimpleFileOptions::default();
+        writer.start_file("META-INF/container.xml", options)?;
+        writer.write_all(
+            br#"<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#,
+        )?;
+        writer.start_file("content.opf", options)?;
+        writer.write_all(
+            br#"<package xmlns="http://www.idpf.org/2007/opf">
+  <metadata>
+    <dc-metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <dc:title>Old Book</dc:title>
+      <dc:language>und</dc:language>
+    </dc-metadata>
+  </metadata>
+</package>"#,
+        )?;
+        writer.finish()?;
+    }
+
+    assert_cmd::Command::cargo_bin("fixepub")?
+        .args(["--language", "fr"])
+        .arg(&input)
+        .assert()
+        .success();
+
+    let mut archive = ZipArchive::new(File::open(temp.path().join("epub2-lang-fixed.epub"))?)?;
+    let mut opf = String::new();
+    archive.by_name("content.opf")?.read_to_string(&mut opf)?;
+    assert!(opf.contains("<dc:language>fr</dc:language>"), "{opf}");
+    assert!(!opf.contains(">und<"), "{opf}");
     Ok(())
 }

@@ -1,5 +1,4 @@
 use clap::Parser;
-use language_tags::LanguageTag;
 
 #[derive(Parser, Debug)]
 #[command(version, about = "Repair EPUB files for Kindle", long_about = None)]
@@ -15,7 +14,6 @@ pub struct Args {
 }
 
 fn parse_language(value: &str) -> Result<String, String> {
-    let tag = LanguageTag::parse(value).map_err(|error| error.to_string())?;
-    tag.validate().map_err(|error| error.to_string())?;
+    crate::epub::validate_language(value)?;
     Ok(value.to_owned())
 }

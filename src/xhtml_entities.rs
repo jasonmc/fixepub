@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 // XHTML 1's entity names constrain the broader HTML5 dependency table.
 // Character values come from html-escape; XML's predefined entities are omitted.
 const XHTML_NAMES: &str =
@@ -18,20 +20,30 @@ scaron sdot sect shy sigma sigmaf sim spades sub sube sum sup sup1 sup2 sup3 sup
 tau there4 theta thetasym thinsp thorn tilde times trade uArr uacute uarr ucirc ugrave uml
 upsih upsilon uuml weierp xi yacute yen yuml zeta zwj zwnj";
 
+static ENTITIES: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
+
 pub(crate) fn entities() -> impl Iterator<Item = (&'static str, &'static str)> {
-    XHTML_NAMES.split_ascii_whitespace().map(|name| {
-        let table = &html_escape::NAMED_ENTITIES;
-        let index = table
-            .binary_search_by(|(key, _)| key.cmp(&name.as_bytes()))
-            .expect("XHTML entity must exist in the HTML entity table");
-        let value = match name {
-            // HTML5 changed these two characters; retain XHTML 1's definitions.
-            "lang" => "\u{2329}",
-            "rang" => "\u{232a}",
-            _ => table[index].1,
-        };
-        (name, value)
-    })
+    ENTITIES
+        .get_or_init(|| {
+            let table = &html_escape::NAMED_ENTITIES;
+            XHTML_NAMES
+                .split_ascii_whitespace()
+                .map(|name| {
+                    let index = table
+                        .binary_search_by(|(key, _)| key.cmp(&name.as_bytes()))
+                        .expect("XHTML entity must exist in the HTML entity table");
+                    let value = match name {
+                        // HTML5 changed these two characters; retain XHTML 1's definitions.
+                        "lang" => "\u{2329}",
+                        "rang" => "\u{232a}",
+                        _ => table[index].1,
+                    };
+                    (name, value)
+                })
+                .collect()
+        })
+        .iter()
+        .copied()
 }
 
 #[cfg(test)]

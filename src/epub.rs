@@ -716,7 +716,7 @@ fn resolve_local(base: &str, reference: &str) -> Option<String> {
         return None;
     }
     if reference.is_empty() {
-        return Some(base.split(['?', '#']).next()?.to_owned());
+        return Some(base.to_owned());
     }
     let parent = base.rsplit_once('/').map_or("", |(parent, _)| parent);
     let joined = if parent.is_empty() {
@@ -745,13 +745,18 @@ fn resolve_local(base: &str, reference: &str) -> Option<String> {
 
 fn repaired_link(base: &str, href: &str, bodies: &HashMap<String, String>) -> Option<String> {
     let (reference, fragment) = href.trim().split_once('#')?;
-    let target = decode_uri(&resolve_local(base, reference)?)?;
+    let resolved = resolve_local(base, reference)?;
+    let target = decode_uri(&resolved)?;
     if bodies.get(&target)? != &decode_uri(fragment)? {
         return None;
     }
     // An empty href has inconsistent reader behavior; use an explicit self URL.
     if reference.is_empty() {
-        Some(base.rsplit('/').next()?.to_owned())
+        let self_name = resolved.rsplit('/').next()?;
+        if self_name.is_empty() {
+            return None;
+        }
+        Some(self_name.to_owned())
     } else {
         Some(reference.to_owned())
     }
@@ -1288,6 +1293,19 @@ mod tests {
             resolve_local("text/nav.xhtml", "../text/dir:one/chapter.xhtml").as_deref(),
             Some("text/dir:one/chapter.xhtml")
         );
+    }
+
+    #[test]
+    fn self_links_strip_base_queries_and_reject_directory_bases() {
+        let bodies = HashMap::from([
+            ("OEBPS/nav.xhtml".to_owned(), "nav".to_owned()),
+            ("OEBPS/chapters/".to_owned(), "dir".to_owned()),
+        ]);
+        assert_eq!(
+            repaired_link("OEBPS/nav.xhtml?path=a/b", "#nav", &bodies).as_deref(),
+            Some("nav.xhtml")
+        );
+        assert!(repaired_link("OEBPS/chapters/", "#dir", &bodies).is_none());
     }
     #[test]
     fn document_entity_declarations_take_precedence_over_defaults() {

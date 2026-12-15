@@ -7,29 +7,26 @@ pub enum FixError {
     #[error("output already exists: {0}; use --force to replace it")]
     OutputExists(std::path::PathBuf),
     #[error("I/O error: {0}")]
-    Io(std::io::Error),
+    Io(#[from] std::io::Error),
     #[error("ZIP error: {0}")]
-    Zip(zip::result::ZipError),
+    Zip(#[from] zip::result::ZipError),
     #[error("progress bar template error: {0}")]
-    ProgressTemplate(indicatif::style::TemplateError),
+    ProgressTemplate(#[from] indicatif::style::TemplateError),
     #[error("invalid input filename: {0}")]
     InvalidFileName(String),
 }
 
-impl From<std::io::Error> for FixError {
-    fn from(err: std::io::Error) -> Self {
-        Self::Io(err)
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
 
-impl From<zip::result::ZipError> for FixError {
-    fn from(err: zip::result::ZipError) -> Self {
-        Self::Zip(err)
-    }
-}
+    #[test]
+    fn wrapped_errors_preserve_error_source() {
+        let io_err: FixError = std::io::Error::other("disk full").into();
+        assert!(io_err.source().is_some());
 
-impl From<indicatif::style::TemplateError> for FixError {
-    fn from(err: indicatif::style::TemplateError) -> Self {
-        Self::ProgressTemplate(err)
+        let zip_err: FixError = zip::result::ZipError::FileNotFound.into();
+        assert!(zip_err.source().is_some());
     }
 }
